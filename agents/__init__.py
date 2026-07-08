@@ -7,8 +7,6 @@ from .r_learning import ContinuousRLearning, RLearning
 from .smart_r import SMART, RelaxedSMART
 from .harmonic_r import Harmonic, WeightedHarmonic
 from .bandits import MAB, ContinuesMAB, UCB, ContinuosUCB
-from .deep_q_wrapper import DeepQWrapper
-from .ppo import PPO, RsmartPPO, SmartPPO, HarmonicPPO, RolloutBuffer
 
 __all__ = [
     'Agent', 'MAX_REWARDS',
@@ -19,6 +17,12 @@ __all__ = [
     'SMART', 'RelaxedSMART',
     'Harmonic', 'WeightedHarmonic',
     'MAB', 'ContinuesMAB', 'UCB', 'ContinuosUCB',
-    'DeepQWrapper',
-    'PPO', 'RsmartPPO', 'SmartPPO', 'HarmonicPPO', 'RolloutBuffer',
 ]
+
+# Deep agents need torch; keep the tabular family importable without it
+try:
+    from .deep_q_wrapper import DeepQWrapper
+    from .ppo import PPO, RsmartPPO, SmartPPO, HarmonicPPO, RolloutBuffer
+    __all__ += ['DeepQWrapper', 'PPO', 'RsmartPPO', 'SmartPPO', 'HarmonicPPO', 'RolloutBuffer']
+except ImportError:  # torch not installed
+    pass
