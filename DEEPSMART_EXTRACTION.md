@@ -8,21 +8,33 @@ developed; almost all of them were tested and not adopted. This repo carries the
 ## 1. How "final" was decided
 
 Not from memory or from the development notes, which disagree with each other in
-places. From the configuration of the runs that produced the paper's final
-figure, read back from the run metadata:
+places. From the configuration of the runs behind the paper's final figures,
+read back from the run metadata. This is the one for DSMART (the cumulative
+rate) on Swimmer; the other variants and tasks differ only in the searched
+hyperparameters (`gae_lambda`, `lr_eta`, `entropy_pressure`, `rm_vbias_coeff`):
 
 ```
 longrun                true          discount                1.0
-eta_debias             true          gae_lambda              0.9
-centre_advantage_only  true          lr_eta                  0.3
-entropy_pressure       0.005         entropy_loss_coeff      0.0
+eta_debias             true          gae_lambda              0.8
+profiled_centring      true          lr_eta                  0.03
+centre_advantage_only  false         rm_vbias_coeff          0.0
+entropy_pressure       0.02          entropy_loss_coeff      0.0
 entropy_pressure_track true          entropy_track_memory_steps  2_000_000
 entropy_pressure_boost true          entropy_boost_efold_steps     400_000
-entropy_warmup_iters   20            pg_divisor              false
-normalize_advantage    false         rm_vbias_coeff          0.0
+entropy_scale_post_centring true     entropy_warmup_iters    20
+normalize_advantage    false         pg_divisor              false
 ```
 
-Two of these are worth flagging because the development notes say otherwise.
+Three of these are worth flagging because the development notes say otherwise.
+
+* **Centering is along the duration profile (`profiled_centring`), and the
+  pressure's scale is read after it (`entropy_scale_post_centring`).** An error
+  in `rho` enters each advantage in proportion to the holding time it
+  accumulates, so subtracting the batch mean removes it only when holding times
+  are equal. The source repo first shipped mean-centering and read the scale
+  before centering; both were corrected, and the corrected forms are the only
+  ones here. There is no switch back: with equal holding times the profile is
+  constant and the two coincide.
 
 * **`entropy_pressure_track` and `entropy_pressure_boost` are ON.** The source
   repo's notes still describe both as experimental, default-off and not shipped.
@@ -43,8 +55,8 @@ Two of these are worth flagging because the development notes say otherwise.
 |---|---|
 | undiscounted objective, `r - rho*tau` in the TD residual | `DeepSMART.rate_residual` |
 | the rate estimator, by inheritance | `APO` / `RsmartDeepSMART` / `SmartDeepSMART` / `SmoothedSmartDeepSMART` |
-| A-centering | `DeepSMART.shape_advantage` |
-| calibrated entropy pressure, with tracking and the starvation boost | `DeepSMART._update_entropy_coeff`, `DeepSMART._boost_step` |
+| A-drift centering, along the duration profile | `DeepSMART.shape_advantage`, `duration_profile` |
+| calibrated entropy pressure on the scale of the centred advantage, with tracking and the starvation boost | `DeepSMART._update_entropy_coeff`, `DeepSMART._boost_step` |
 | debiased rate estimators | already in `smdp_agents/average_rates.py` (`NormalizedEMA`) |
 | value-bias correction `rm_vbias_coeff` | inherited from `PPO`; a searched hyperparameter, kept as a parameter |
 
@@ -54,8 +66,8 @@ the number of iterations per unit of simulated time depends on the dwell regime.
 
 ## 3. Dropped, with the reason
 
-Every one of these was an arm that was run and not adopted. None appears in the
-final configuration, and none is referenced by the paper.
+Every one of these was run and is not part of the final algorithm. None is on
+in the final configuration, and none is referenced by the paper.
 
 | dropped | what it was | why it is not here |
 |---|---|---|
@@ -64,8 +76,8 @@ final configuration, and none is referenced by the paper.
 | `eta_consistency_weight` | per-sample model-consistency weighting of the rate estimator | no effect in the shipped configuration; the one regime where it helped is unexplained and was not adopted |
 | `auto_entropy` | entropy as a constraint solved by dual ascent | the dual rediscovered the right scale but the schedule never reached it; superseded by specifying the ratio directly |
 | `residual_eta_beta` | closed-loop rate estimator | halved the rate error and changed no outcome |
-| `profiled_centring` | dwell-profiled rather than mean centring | the dwell-correlated component of the offset is not distinguishable from zero |
 | `exact_value_centring` | an exact form of the value-constraint correction | acts on the critic target; the offset that matters lives in the advantage |
+| `centre_advantage_only` | subtracting the batch mean of the advantage | exact only when every decision lasts equally long; superseded by A-drift centering, which contains it as that special case |
 | `normalize_advantage` | z-scoring the advantage | mutually exclusive with A-centering and not the published choice. It remains a `PPO` option because it predates this work; `DeepSMART` overrides the hook and does not use it |
 | `pg_divisor` | the `1/mean(tau)` advantage factor | criterion-invariant; see above |
 
@@ -78,8 +90,8 @@ that live in the experiment repo, not here.
 | paper figure | environment | reproducible here |
 |---|---|---|
 | episodic vs continuing training (Swimmer) | `examples/envs/mujoco_smdp.py` | **algorithm and env yes, numbers no** |
-| A-centering (Swimmer, Ant) | `examples/envs/mujoco_smdp.py` | **algorithm and env yes, numbers no** |
-| A-centering + pressure (Swimmer, Ant) | `examples/envs/mujoco_smdp.py` | **algorithm and env yes, numbers no** |
+| A-drift centering (Swimmer, Ant) | `examples/envs/mujoco_smdp.py` | **algorithm and env yes, numbers no** |
+| A-drift centering + pressure (Swimmer, Ant) | `examples/envs/mujoco_smdp.py` | **algorithm and env yes, numbers no** |
 | PPO with/without calibrated pressure (Swimmer) | `examples/envs/mujoco_smdp.py` | **algorithm and env yes, numbers no** |
 | MDP vs SMDP, sample efficiency (Swimmer) | `examples/envs/mujoco_smdp.py` | **algorithm and env yes, numbers no** |
 | Whack-a-Mole champions | `examples/envs/kinova_wam.py` | **algorithm yes, numbers no** — the env is here; the hyperparameter sweep that selected the champions is not |
@@ -125,5 +137,5 @@ formulation turns on.
    `entropy_loss_coeff` with 0 on every iteration, silently discarding a fixed
    coefficient the caller had set.
 5. **The default `entropy_pressure = 0.02` is a placeholder.** The value is
-   environment-specific and was searched per environment; the Swimmer champion
-   used 0.005. There is no universal setting and the paper claims none.
+   environment-specific and was searched per environment; the Swimmer champions
+   used 0.02 or 0.005, depending on the rate estimator. There is no universal setting and the paper claims none.

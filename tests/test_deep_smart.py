@@ -11,7 +11,7 @@ from smdp_agents.deep_smart import (
     CumulativeWeightedHarmonicDeepSMART, DiscreteRsmartDeepSMART,
     ExperimentalCumulativeWeightedHarmonicDeepSMART,
     ExperimentalWeightedHarmonicDeepSMART, HarmonicDeepSMART,
-    RsmartDeepSMART, SmartDeepSMART, SmoothedSmartDeepSMART)
+    RsmartDeepSMART, SmartDeepSMART, SmoothedSmartDeepSMART, duration_profile)
 
 OBS, ACT, T, B = 4, 2, 12, 3
 
@@ -26,6 +26,13 @@ def rollout(agent, obs_dim=OBS, n=T, b=B, tau=2.0, seed=0):
         buf.add(o, a, torch.randn(b, generator=g), torch.zeros(b),
                 torch.zeros(b), v, lp, time=torch.full((b,), float(tau)))
     return buf, torch.zeros(b)
+
+
+def stacked(time=None, term=None):
+    """The fields of a stacked [T, B] rollout that advantage shaping reads."""
+    return {"obs": torch.randn(T, B, OBS), "rew": torch.zeros(T, B),
+            "time": torch.full((T, B), 2.0) if time is None else time,
+            "term": torch.zeros(T, B) if term is None else term}
 
 
 class DeepSMARTTests(unittest.TestCase):
@@ -43,24 +50,12 @@ class DeepSMARTTests(unittest.TestCase):
             self.assertTrue(math.isfinite(stats["loss"]), cls.__name__)
             self.assertIn("realised_pressure", stats)
 
-    def test_a_centering_removes_the_batch_mean(self):
-        agent = RsmartDeepSMART(OBS, ACT, seed=0)
-        adv = torch.randn(T, B) + 7.0           # a large shared offset
-        valid = torch.ones(T, B)
-        batch = {"obs": torch.randn(T, B, OBS), "rew": torch.zeros(T, B),
-                 "time": torch.full((T, B), 2.0)}
-        out = agent.shape_advantage(adv, valid, batch)
-        self.assertAlmostEqual(float(out.mean()), 0.0, places=5)
-        # the ranking the policy gradient uses is untouched
-        self.assertTrue(torch.allclose(out - out.mean(), adv - adv.mean(), atol=1e-6))
-
     def test_pressure_is_off_during_warmup_then_calibrated(self):
         agent = RsmartDeepSMART(OBS, ACT, seed=0, entropy_pressure=0.05,
                             entropy_warmup_iters=3, pressure_track=False,
                             pressure_boost=False)
         valid = torch.ones(T, B)
-        batch = {"obs": torch.randn(T, B, OBS), "rew": torch.zeros(T, B),
-                 "time": torch.full((T, B), 2.0)}
+        batch = stacked()
         scales = [1.0, 3.0, 2.0]                 # median is 2.0
         for s in scales[:-1]:
             agent.shape_advantage(torch.randn(T, B, generator=torch.Generator().manual_seed(1)) * s, valid, batch)
@@ -76,8 +71,7 @@ class DeepSMARTTests(unittest.TestCase):
                             pressure_track_steps=1.0,   # one iteration = full memory
                             pressure_boost=False)
         valid = torch.ones(T, B)
-        batch = {"obs": torch.randn(T, B, OBS), "rew": torch.zeros(T, B),
-                 "time": torch.full((T, B), 2.0)}
+        batch = stacked()
         base = torch.randn(T, B, generator=torch.Generator().manual_seed(2))
         agent.shape_advantage(base * 10.0, valid, batch)     # freeze at a large scale
         frozen = agent._adv_std_frozen
@@ -90,8 +84,7 @@ class DeepSMARTTests(unittest.TestCase):
                             entropy_warmup_iters=1, pressure_track=True,
                             pressure_track_steps=1.0, pressure_boost=False)
         valid = torch.ones(T, B)
-        batch = {"obs": torch.randn(T, B, OBS), "rew": torch.zeros(T, B),
-                 "time": torch.full((T, B), 2.0)}
+        batch = stacked()
         base = torch.randn(T, B, generator=torch.Generator().manual_seed(3))
         agent.shape_advantage(base * 10.0, valid, batch)
         floor = 0.05 * agent._adv_std_frozen
@@ -108,8 +101,7 @@ class DeepSMARTTests(unittest.TestCase):
                   pressure_track=True, pressure_track_steps=720.0,
                   pressure_boost=True, boost_efold_steps=720.0)
         valid = torch.ones(T, B)
-        batch = {"obs": torch.randn(T, B, OBS), "rew": torch.zeros(T, B),
-                 "time": torch.full((T, B), 2.0)}
+        batch = stacked()
         base = torch.randn(T, B, generator=torch.Generator().manual_seed(4))
 
         healthy = RsmartDeepSMART(OBS, ACT, seed=0, **kw)
@@ -148,6 +140,83 @@ class DeepSMARTTests(unittest.TestCase):
 
     def test_continuous_default_is_gaussian(self):
         self.assertFalse(RsmartDeepSMART(OBS, ACT, seed=0).discrete)
+
+
+class ADriftCenteringTests(unittest.TestCase):
+    """The rate error is removed along the duration profile, not as a constant."""
+
+    LAM = 0.9
+
+    def setUp(self):
+        g = torch.Generator().manual_seed(5)
+        self.time = torch.randint(1, 6, (T, B), generator=g).float()
+        self.term = torch.zeros(T, B)
+        self.term[4, 1] = 1.0
+        self.valid = torch.ones(T, B)
+        self.adv = torch.randn(T, B, generator=g)
+        self.profile = duration_profile(self.time, 1.0 - self.term,
+                                        torch.full((T, B), self.LAM))
+
+    def agent(self, cls=RsmartDeepSMART):
+        return cls(OBS, ACT, seed=0, gae_lambda=self.LAM)
+
+    def test_constant_durations_reduce_to_mean_centering(self):
+        adv = self.adv + 7.0
+        out = self.agent().shape_advantage(adv, self.valid, stacked())
+        self.assertTrue(torch.allclose(out, adv - adv.mean(), atol=1e-5))
+
+    def test_a_rate_error_of_any_size_cancels(self):
+        batch = stacked(self.time, self.term)
+        agent = self.agent()
+        exact = agent.shape_advantage(self.adv, self.valid, batch)
+        scale = agent.adv_std
+        for eps in (0.5, -3.0, 5.0):
+            with self.subTest(eps=eps):
+                biased = self.adv + eps * self.profile
+                out = agent.shape_advantage(biased, self.valid, batch)
+                self.assertTrue(torch.allclose(out, exact, atol=1e-3))
+                # ...and the scale the entropy pressure reads is as free of it
+                self.assertAlmostEqual(agent.adv_std, scale, places=3)
+                # subtracting the mean instead would leave the error in
+                self.assertFalse(torch.allclose(biased - biased.mean(),
+                                                self.adv - self.adv.mean(), atol=0.1))
+
+    def test_the_centred_advantage_sums_to_zero_over_the_valid_entries(self):
+        valid = self.valid.clone()
+        valid[2, 0] = valid[9, 2] = 0.0
+        out = self.agent().shape_advantage(self.adv + 3.0, valid,
+                                           stacked(self.time, self.term))
+        self.assertAlmostEqual(float(out[valid > 0].sum()), 0.0, places=3)
+
+    def test_the_scale_is_read_from_the_centred_advantage(self):
+        agent = self.agent()
+        biased = self.adv + 2.0 * self.profile
+        out = agent.shape_advantage(biased, self.valid, stacked(self.time, self.term))
+        self.assertAlmostEqual(agent.adv_std, float(out.std()), places=5)
+        self.assertGreater(float(biased.std()), 2.0 * agent.adv_std)
+
+    def test_apo_centres_on_the_mean_whatever_the_durations(self):
+        adv = self.adv + 7.0
+        out = self.agent(APO).shape_advantage(adv, self.valid, stacked(self.time))
+        self.assertTrue(torch.allclose(out, adv - adv.mean(), atol=1e-5))
+
+    def test_profile_is_constant_when_the_holding_time_is(self):
+        profile = duration_profile(torch.full((T, B), 2.0), torch.ones(T, B),
+                                   torch.full((T, B), self.LAM))
+        self.assertTrue(torch.allclose(profile,
+                                       torch.full((T, B), 2.0 / (1.0 - self.LAM)),
+                                       rtol=1e-5))
+
+    def test_profile_stops_at_a_termination(self):
+        self.assertAlmostEqual(float(self.profile[4, 1]), float(self.time[4, 1]))
+        self.assertAlmostEqual(
+            float(self.profile[3, 1]),
+            float(self.time[3, 1] + self.LAM * self.time[4, 1]), places=5)
+
+    def test_profile_stops_at_the_rollout_edge_when_it_cannot_converge(self):
+        profile = duration_profile(self.time, torch.ones(T, B), torch.ones(T, B))
+        self.assertTrue(torch.equal(profile[-1], self.time[-1]))
+        self.assertTrue(torch.allclose(profile[0], self.time.sum(0)))
 
 
 class RateEstimatorTests(unittest.TestCase):
@@ -224,8 +293,7 @@ class ToggleTests(unittest.TestCase):
     def setUp(self):
         self.adv = torch.randn(T, B, generator=torch.Generator().manual_seed(9)) + 4.0
         self.valid = torch.ones(T, B)
-        self.batch = {"obs": torch.randn(T, B, OBS), "rew": torch.zeros(T, B),
-                      "time": torch.full((T, B), 2.0)}
+        self.batch = stacked()
 
     def test_a_centering_off_leaves_the_offset(self):
         agent = RsmartDeepSMART(OBS, ACT, seed=0, a_centering=False)

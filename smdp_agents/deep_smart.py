@@ -7,17 +7,23 @@ PPO's clipped surrogate with three changes, and nothing else:
    correction ``r - rho*tau``, where ``tau`` is the decision's holding time and
    ``rho`` is an estimate of the long-run rate.
 
-2. **A-centering.** The batch advantage is centred on its own mean before the
-   optimisation epochs. Any estimate of ``rho`` carries tracking error, and that
-   error enters every advantage in the batch as a SHARED offset. Zero-mean noise
-   averages out over an epoch of minibatches; a shared offset does not — it
-   accumulates linearly in the update while the noise grows as its square root.
-   Subtracting the batch mean removes it without touching the ranking of actions,
-   which is all the policy gradient uses.
+2. **A-drift centering.** Any estimate of ``rho`` carries tracking error, and
+   through the ``- rho*tau`` term that error enters each advantage in proportion
+   to the holding time the advantage accumulates,
+   ``D_t = sum_k lambda^k tau_{t+k}``. It is a systematic drift, not noise:
+   zero-mean noise averages out over an epoch of minibatches, while the drift
+   accumulates linearly in the update. Before the optimisation epochs the
+   batch's total advantage is therefore subtracted along that profile,
+   ``A_t - D_t * sum(A) / sum(D)``, which cancels the error whatever its size
+   and without estimating it (see ``shape_advantage``). When every decision
+   lasts equally long ``D`` is constant and this is plain mean-centering. When
+   durations vary, subtracting the mean would leave a residue correlated with
+   duration, which is the very axis an SMDP policy optimises.
 
 3. **Calibrated entropy pressure.** The entropy bonus ``c_H`` is specified as a
-   RATIO to the advantage scale rather than as an absolute coefficient (see
-   ``_update_entropy_coeff``).
+   RATIO to the scale of the centred advantage rather than as an absolute
+   coefficient (see ``_update_entropy_coeff``). Because the centred advantage
+   does not depend on the rate error, neither does the bonus.
 
 ``rho`` is not DeepSMART's business: it is supplied by inheriting one of the rate
 estimators, so the algorithm and the estimator vary independently::
@@ -61,8 +67,35 @@ from .relaxed_smart import RelaxedSMART
 from .smart_r import SMART, SmoothedSMART
 
 
+def duration_profile(tau, nd, decay):
+    """The holding time each advantage accumulates: ``D_t = sum_k decay^k tau_{t+k}``.
+
+    Computed as ``D_t = tau_t + decay_t * nd_t * D_{t+1}``, which is GAE's own
+    recursion with the TD residual replaced by the holding time. ``D`` is
+    therefore the weight with which an error in ``rho`` reaches each advantage.
+    ``tau``, ``nd`` (0 where the episode terminated, else 1) and ``decay`` (the
+    per-step factor GAE applies) are time-major ``[T, B]``.
+
+    Past the end of the rollout the holding time is taken to stay at its last
+    value, which closes the sum geometrically. This is the counterpart of GAE
+    bootstrapping from a value estimate there, and it is what keeps the profile
+    constant when the holding time is: cut off at the edge instead, the last
+    rows would fall short of the rest, and constant durations would no longer
+    reduce to mean-centering. Where ``decay >= 1`` the tail does not converge
+    and the sum stops at the edge.
+    """
+    profile = torch.empty_like(tau)
+    last = decay[-1]
+    tail = torch.where(last < 1.0, last / (1.0 - last).clamp_min(1e-12),
+                       torch.zeros_like(last))
+    profile[-1] = tau[-1] * (1.0 + nd[-1] * tail)
+    for t in reversed(range(tau.shape[0] - 1)):
+        profile[t] = tau[t] + decay[t] * nd[t] * profile[t + 1]
+    return profile
+
+
 class DeepSMART(PPO):
-    """Average-reward PPO with A-centering and calibrated entropy pressure.
+    """Average-reward PPO with A-drift centering and calibrated entropy pressure.
 
     Subclass it together with a rate estimator; see the module docstring.
     """
@@ -86,8 +119,9 @@ class DeepSMART(PPO):
             every iteration, silently discarding a fixed coefficient you had set.
             Use ``calibrated_pressure=False``, which leaves the coefficient alone.
         entropy_pressure
-            The target ratio ``p = c_H / std(A)``. This is the hyperparameter to
-            search; it is environment-specific and we make no claim of a
+            The target ratio ``p = c_H / std(A)``, with ``A`` the advantage the
+            policy loss sees, i.e. after centering. This is the hyperparameter
+            to search; it is environment-specific and we make no claim of a
             universal value.
         entropy_warmup_iters
             Iterations used to measure the advantage scale before the bonus is
@@ -126,7 +160,7 @@ class DeepSMART(PPO):
         self.boost_frac = float(boost_frac)
         self.boost_max = float(boost_max)
 
-        self.adv_std = float("nan")          # advantage scale of the last batch
+        self.adv_std = float("nan")          # advantage scale of the last batch, centred
         self.realised_pressure = float("nan")  # c_H / std(A), the delivered ratio
         self.boost = 1.0
         self._warmup = []
@@ -153,21 +187,46 @@ class DeepSMART(PPO):
 
     # --- advantage conditioning --------------------------------------------
     def shape_advantage(self, adv, valid, batch):
-        """Measure the advantage scale, set ``c_H`` from it, then A-centre."""
+        """A-drift centre, then set ``c_H`` from the scale of the result.
+
+        The order matters. The uncentred advantage still contains the rate
+        error, so a scale read from it would let that error into the entropy
+        bonus; the centred advantage is free of it, and so is everything
+        derived from it.
+        """
         m = valid > 0
-        a = adv[m]
-        if a.numel() < 2:
+        if int(m.sum()) < 2:
             return adv
-        self.adv_std = float(a.std().item())
+        centred = self._drift_centre(adv, m, batch) if self.a_centering else adv
+        self.adv_std = float(centred[m].std().item())
         if self.calibrated_pressure:
             self._update_entropy_coeff(batch)
         if not self.a_centering:
             return super().shape_advantage(adv, valid, batch)
-        return adv - a.mean()
+        return centred
+
+    def _drift_centre(self, adv, m, batch):
+        """Subtract the batch's total advantage along the duration profile.
+
+        Write the advantage as ``A = A* + eps * D``, with ``A*`` what an exact
+        rate would have given, ``eps`` the rate error and ``D`` the
+        :func:`duration_profile`. Then ``A - D * sum(A) / sum(D)`` equals
+        ``A* - D * sum(A*) / sum(D)``: the error cancels identically, for any
+        ``eps``, without being estimated. Sums run over the valid entries.
+        """
+        time = batch["time"]
+        profile = duration_profile(self.dwell(time), 1.0 - batch["term"],
+                                   self.gae_lambda * self.discount ** time)
+        total = profile[m].sum()
+        if not float(total) > 0.0:
+            return adv
+        return adv - profile * (adv[m].sum() / total)
 
     # --- calibrated entropy pressure ---------------------------------------
     def _update_entropy_coeff(self, batch):
         """Set ``c_H`` so that ``c_H / std(A)`` tracks the configured ratio ``p``.
+
+        ``std(A)`` is ``self.adv_std``, read by ``shape_advantage`` after centering.
 
         The entropy bonus and the policy-gradient term act on the same quantity —
         the width of the policy — but in different units. The objective's force

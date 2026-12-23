@@ -145,16 +145,21 @@ agent = RsmartDeepSMART(obs_dim, n_options, discrete=True)
 with three changes and nothing else:
 
 1. **No discounting** (`gamma = 1`); the TD residual carries `r - rho*tau`.
-2. **A-centering** — the batch advantage is centred on its own mean. Any
-   estimate of `rho` has tracking error, and that error enters every advantage
-   in the batch as a *shared* offset: zero-mean noise averages out over an epoch
-   of minibatches, a shared offset accumulates. Subtracting the batch mean
-   removes it without changing the ranking of actions.
+2. **A-drift centering** — any estimate of `rho` has tracking error, and through
+   the `- rho*tau` term that error enters each advantage in proportion to the
+   holding time the advantage accumulates, `D_t = sum_k lambda^k tau_{t+k}`.
+   Zero-mean noise averages out over an epoch of minibatches; this drift
+   accumulates. The batch's total advantage is therefore subtracted along that
+   profile, `A_t - D_t * sum(A) / sum(D)`, which cancels the error whatever its
+   size and without estimating it. With equal holding times `D` is constant and
+   this is mean-centering; with varying ones, subtracting the mean would leave a
+   residue correlated with duration.
 3. **Calibrated entropy pressure** — the entropy bonus is specified as the ratio
    `p = c_H / std(A)` rather than as an absolute coefficient, and is re-derived
-   as the advantage scale moves. A fixed coefficient is a fixed force against a
-   moving one, so it means something different on every task and at every point
-   of a run.
+   as the advantage scale moves. `A` is the centred advantage, so the bonus is
+   as independent of the rate error as the policy gradient is. A fixed
+   coefficient is a fixed force against a moving one, so it means something
+   different on every task and at every point of a run.
 
 Adding a variant is one line — inherit `DeepSMART` plus a tabular rate agent, and
 pick how a batch feeds the rate updater via `rho_reduce` (`"mean"`, `"sum"`, or
@@ -264,7 +269,7 @@ object should not reseed the interpreter behind your back.
 | `ContinuosUCB` | UCB with time-averaged rewards (SMDP) | — |
 | `DeepQWrapper` | Neural network Q-function around any of the above | Mnih et al., [*Human-level control through deep reinforcement learning*](https://www.nature.com/articles/nature14236), Nature 2015 |
 | `PPO` | Clipped-surrogate PPO with GAE (discounted, no rate correction) | Schulman et al., [*Proximal Policy Optimization Algorithms*](https://arxiv.org/abs/1707.06347), 2017 |
-| `DeepSMART` | Average-reward policy optimisation for SMDPs: undiscounted, A-centered advantage, calibrated entropy pressure | Shtossel et al. 2026 |
+| `DeepSMART` | Average-reward policy optimisation for SMDPs: undiscounted, A-drift-centered advantage, calibrated entropy pressure | Shtossel et al. 2026 |
 | `APO` | DeepSMART with duration ignored (`tau == 1`) | Gosavi 2004 (rate) + Schulman et al. 2017 |
 | `SmartDeepSMART` | DeepSMART with the SMART cumulative rate | Das et al. 1999 (rate) |
 | `RsmartDeepSMART` | DeepSMART with the Relaxed SMART smoothed rate | Gosavi 2004 (rate) |
