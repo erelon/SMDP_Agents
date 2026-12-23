@@ -169,14 +169,11 @@ class ADriftCenteringTests(unittest.TestCase):
         batch = stacked(self.time, self.term)
         agent = self.agent()
         exact = agent.shape_advantage(self.adv, self.valid, batch)
-        scale = agent.adv_std
         for eps in (0.5, -3.0, 5.0):
             with self.subTest(eps=eps):
                 biased = self.adv + eps * self.profile
                 out = agent.shape_advantage(biased, self.valid, batch)
                 self.assertTrue(torch.allclose(out, exact, atol=1e-3))
-                # ...and the scale the entropy pressure reads is as free of it
-                self.assertAlmostEqual(agent.adv_std, scale, places=3)
                 # subtracting the mean instead would leave the error in
                 self.assertFalse(torch.allclose(biased - biased.mean(),
                                                 self.adv - self.adv.mean(), atol=0.1))
@@ -188,12 +185,12 @@ class ADriftCenteringTests(unittest.TestCase):
                                            stacked(self.time, self.term))
         self.assertAlmostEqual(float(out[valid > 0].sum()), 0.0, places=3)
 
-    def test_the_scale_is_read_from_the_centred_advantage(self):
+    def test_the_scale_is_read_before_centering(self):
         agent = self.agent()
         biased = self.adv + 2.0 * self.profile
         out = agent.shape_advantage(biased, self.valid, stacked(self.time, self.term))
-        self.assertAlmostEqual(agent.adv_std, float(out.std()), places=5)
-        self.assertGreater(float(biased.std()), 2.0 * agent.adv_std)
+        self.assertAlmostEqual(agent.adv_std, float(biased.std()), places=5)
+        self.assertGreater(agent.adv_std, 2.0 * float(out.std()))
 
     def test_apo_centres_on_the_mean_whatever_the_durations(self):
         adv = self.adv + 7.0

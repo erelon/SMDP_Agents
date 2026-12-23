@@ -21,20 +21,19 @@ centre_advantage_only  false         rm_vbias_coeff          0.0
 entropy_pressure       0.02          entropy_loss_coeff      0.0
 entropy_pressure_track true          entropy_track_memory_steps  2_000_000
 entropy_pressure_boost true          entropy_boost_efold_steps     400_000
-entropy_scale_post_centring true     entropy_warmup_iters    20
-normalize_advantage    false         pg_divisor              false
+normalize_advantage    false         entropy_warmup_iters    20
+pg_divisor             false
 ```
 
 Three of these are worth flagging because the development notes say otherwise.
 
-* **Centering is along the duration profile (`profiled_centring`), and the
-  pressure's scale is read after it (`entropy_scale_post_centring`).** An error
+* **Centering is along the duration profile (`profiled_centring`).** An error
   in `rho` enters each advantage in proportion to the holding time it
   accumulates, so subtracting the batch mean removes it only when holding times
-  are equal. The source repo first shipped mean-centering and read the scale
-  before centering; both were corrected, and the corrected forms are the only
-  ones here. There is no switch back: with equal holding times the profile is
-  constant and the two coincide.
+  are equal. The source repo first shipped mean-centering; it was corrected, and
+  the corrected form is the only one here. There is no switch back: with equal
+  holding times the profile is constant and the two coincide. The entropy
+  pressure's scale is the standard deviation of the advantage before centering.
 
 * **`entropy_pressure_track` and `entropy_pressure_boost` are ON.** The source
   repo's notes still describe both as experimental, default-off and not shipped.

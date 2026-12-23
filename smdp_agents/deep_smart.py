@@ -119,9 +119,8 @@ class DeepSMART(PPO):
             every iteration, silently discarding a fixed coefficient you had set.
             Use ``calibrated_pressure=False``, which leaves the coefficient alone.
         entropy_pressure
-            The target ratio ``p = c_H / std(A)``, with ``A`` the advantage the
-            policy loss sees, i.e. after centering. This is the hyperparameter
-            to search; it is environment-specific and we make no claim of a
+            The target ratio ``p = c_H / std(A)``, with ``A`` the GAE advantage
+            before centering. This is the hyperparameter to search; it is environment-specific and we make no claim of a
             universal value.
         entropy_warmup_iters
             Iterations used to measure the advantage scale before the bonus is
@@ -160,7 +159,7 @@ class DeepSMART(PPO):
         self.boost_frac = float(boost_frac)
         self.boost_max = float(boost_max)
 
-        self.adv_std = float("nan")          # advantage scale of the last batch, centred
+        self.adv_std = float("nan")          # advantage scale of the last batch
         self.realised_pressure = float("nan")  # c_H / std(A), the delivered ratio
         self.boost = 1.0
         self._warmup = []
@@ -187,23 +186,20 @@ class DeepSMART(PPO):
 
     # --- advantage conditioning --------------------------------------------
     def shape_advantage(self, adv, valid, batch):
-        """A-drift centre, then set ``c_H`` from the scale of the result.
+        """Set ``c_H`` from the scale of the advantage, then A-drift centre it.
 
-        The order matters. The uncentred advantage still contains the rate
-        error, so a scale read from it would let that error into the entropy
-        bonus; the centred advantage is free of it, and so is everything
-        derived from it.
+        The scale is the standard deviation of the GAE advantage as computed,
+        before centering; the policy loss uses the centred advantage.
         """
         m = valid > 0
         if int(m.sum()) < 2:
             return adv
-        centred = self._drift_centre(adv, m, batch) if self.a_centering else adv
-        self.adv_std = float(centred[m].std().item())
+        self.adv_std = float(adv[m].std().item())
         if self.calibrated_pressure:
             self._update_entropy_coeff(batch)
         if not self.a_centering:
             return super().shape_advantage(adv, valid, batch)
-        return centred
+        return self._drift_centre(adv, m, batch)
 
     def _drift_centre(self, adv, m, batch):
         """Subtract the batch's total advantage along the duration profile.
@@ -226,7 +222,7 @@ class DeepSMART(PPO):
     def _update_entropy_coeff(self, batch):
         """Set ``c_H`` so that ``c_H / std(A)`` tracks the configured ratio ``p``.
 
-        ``std(A)`` is ``self.adv_std``, read by ``shape_advantage`` after centering.
+        ``std(A)`` is ``self.adv_std``, read by ``shape_advantage`` before centering.
 
         The entropy bonus and the policy-gradient term act on the same quantity —
         the width of the policy — but in different units. The objective's force

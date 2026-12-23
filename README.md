@@ -156,10 +156,9 @@ with three changes and nothing else:
    residue correlated with duration.
 3. **Calibrated entropy pressure** — the entropy bonus is specified as the ratio
    `p = c_H / std(A)` rather than as an absolute coefficient, and is re-derived
-   as the advantage scale moves. `A` is the centred advantage, so the bonus is
-   as independent of the rate error as the policy gradient is. A fixed
-   coefficient is a fixed force against a moving one, so it means something
-   different on every task and at every point of a run.
+   as the advantage scale moves. `A` here is the advantage before centering. A
+   fixed coefficient is a fixed force against a moving one, so it means
+   something different on every task and at every point of a run.
 
 Adding a variant is one line — inherit `DeepSMART` plus a tabular rate agent, and
 pick how a batch feeds the rate updater via `rho_reduce` (`"mean"`, `"sum"`, or
